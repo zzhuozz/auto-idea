@@ -1,0 +1,31 @@
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"PingFang SC, Arial, sans-serif","fontSize":"17px","lineColor":"#647482","edgeLabelBackground":"#ffffff","clusterBkg":"#f4f8f7","clusterBorder":"#9cb9af"},"flowchart":{"htmlLabels":false,"curve":"linear","nodeSpacing":28,"rankSpacing":42,"padding":14}}}%%
+flowchart TB
+    cli["auto_idea.py<br/>命令入口"]
+    single["generate · 单次选题<br/>evidence.py 给本地论文材料编号"]
+    opt["optimize · optimization.py<br/>GEPA 在 briefs.json 的训练集和验证集上评估候选"]
+    cli --> single
+    cli --> opt
+    subgraph research["research.py · 共享科研流程"]
+      direction["framework/research-taste.md<br/>已确认的选题偏好"]
+      writer["生成研究提案<br/>当前指令 + 科研框架 + 论文材料"]
+      judge["独立评审<br/>对照同批材料，给出评分和修改意见"]
+      direction --> writer
+      writer --> judge
+    end
+    single -->|"初始或指定指令"| writer
+    opt -->|"候选指令与任务材料"| writer
+    judge -. "训练提案与评语" .-> opt
+    judge -->|"generate 输出"| idea["研究提案 + 评审意见"]
+    opt -->|"按验证集均分选版"| files["runs/run-*/<br/>best-prompt.md · result.json · framework.md"]
+    classDef entry fill:#213e45,color:#fff,stroke:#213e45;
+    classDef route fill:#e9f1f5,color:#173f50,stroke:#7093a4;
+    classDef gepa fill:#f7eee0,color:#61431f,stroke:#b99a66;
+    classDef stage fill:#fff,color:#183e36,stroke:#789e90;
+    classDef guide fill:#e5f0e9,color:#234c3a,stroke:#83a58a;
+    classDef output fill:#f5f7fa,color:#273848,stroke:#a4afba;
+    class cli entry;
+    class single route;
+    class opt gepa;
+    class writer,judge stage;
+    class direction guide;
+    class idea,files output;

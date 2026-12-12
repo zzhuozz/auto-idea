@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+runs/
+.env
+idea.md
+/ideas/
+/briefs.local.json

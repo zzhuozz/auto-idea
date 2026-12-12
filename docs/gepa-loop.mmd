@@ -1,0 +1,17 @@
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"PingFang SC, Arial, sans-serif","fontSize":"18px","lineColor":"#6b7885","edgeLabelBackground":"#fff"},"flowchart":{"htmlLabels":false,"curve":"linear","nodeSpacing":28,"rankSpacing":32,"padding":10,"wrappingWidth":260}}}%%
+flowchart TB
+    start["初始指令在验证集上评分<br/>建立候选池"] --> budget{"还有评估预算？"}
+    budget -->|有| parent["从候选池选一版指令<br/>在一批训练题上生成提案并评审"]
+    parent --> rewrite["反思模型读取提案与评语<br/>改写生成指令"]
+    rewrite --> compare{"新版在同批训练题上<br/>总分提高了吗？"}
+    compare -->|提高| keep["用新版跑验证集<br/>更新候选池及 Pareto 前沿"]
+    keep ==>|下一轮| budget
+    compare ==>|未提高，跳过新版，进入下一轮| budget
+    budget -->|用完| export["导出验证均分最高的指令<br/>best-prompt.md"]
+    classDef stage fill:#f2f6f8,stroke:#8195a0,color:#193642;
+    classDef decision fill:#fff2d9,stroke:#b98335,color:#66491e;
+    classDef result fill:#e7f2eb,stroke:#79a385,color:#274b33;
+    class start,parent,rewrite stage;
+    class budget,compare decision;
+    class keep,export result;
+    linkStyle 5,6 stroke:seagreen,stroke-width:4px,color:darkgreen
