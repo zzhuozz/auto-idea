@@ -98,6 +98,31 @@ class Paragraphs(HTMLParser):
             self.parts = None
 
 
+class ArxivMetadata(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.values = {}
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "meta" and attrs.get("name"):
+            self.values[attrs["name"]] = attrs.get("content", "")
+
+
+def arxiv_record(identifier):
+    url = "https://arxiv.org/abs/" + identifier
+    page = ArxivMetadata()
+    page.feed(fetch(url))
+    title = page.values.get("citation_title")
+    if not title:
+        raise ValueError("arXiv 页面缺少可核验的论文题名")
+    date = page.values.get("citation_date", "")
+    return {"title": title, "url": url, "arxiv": identifier,
+            "doi": page.values.get("citation_doi") or "10.48550/arXiv." + identifier,
+            "abstract": page.values.get("citation_abstract"),
+            "year": int(date[:4]) if date[:4].isdigit() else None}
+
+
 class Literature:
     def __init__(self):
         self.papers = {}
@@ -130,6 +155,25 @@ class Literature:
     def search(self, query, retry_failed=False):
         key = normalized(query).casefold()
         record = self.queries.setdefault(key, {"query": query, "hits": {}, "errors": {}})
+        # A known paper identifier/name is a source lookup, not a long keyword query.
+        direct = []
+        for pid, paper in self.papers.items():
+            names = paper.get("lookup_names", [])
+            if any(re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", query, re.I) for name in names):
+                direct.append(pid)
+        identifiers = list(dict.fromkeys(re.findall(r"\b\d{4}\.\d{4,5}(?:v\d+)?\b", query)))
+        for identifier in identifiers:
+            pid = self.identifiers.get(identifier)
+            if pid:
+                direct.append(pid)
+                continue
+            try:
+                direct.append(self.register(arxiv_record(identifier), "arXivDirect"))
+            except (OSError, ValueError, KeyError) as exc:
+                record["errors"]["arXivDirect:" + identifier] = str(exc)
+        if direct:
+            record["hits"]["KnownSource"] = list(dict.fromkeys(pid for pid in direct if pid))
+            return record
         for source, search in [("Semantic Scholar", semantic_scholar), ("OpenAlex", openalex)]:
             if source in record["hits"] or (source in record["errors"] and not retry_failed):
                 continue
@@ -146,6 +190,9 @@ class Literature:
         result = {}
         if paper.get("abstract"):
             result["abstract"] = paper["abstract"]
+        if paper.get("provided_passages"):
+            result.update({location: normalized(text) for location, text in paper["provided_passages"].items()})
+            return result
         arxiv = paper.get("arxiv") or ""
         if arxiv and re.fullmatch(r"(?:[\w.-]+/)?\d+(?:\.\d+)?(?:v\d+)?", arxiv):
             url = f"https://arxiv.org/html/{arxiv}"

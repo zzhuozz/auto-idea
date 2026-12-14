@@ -12,9 +12,9 @@ from urllib.parse import quote
 from autoidea.literature import fetch, normalized
 
 API = "https://api.openalex.org/works"
-FIELDS = "id,title,doi,publication_year,cited_by_count,referenced_works_count"
+FIELDS = "id,title,doi,publication_year,cited_by_count,referenced_works_count,abstract_inverted_index"
 DETAIL = FIELDS + ",referenced_works"
-TEXT = FIELDS + ",abstract_inverted_index,locations"
+TEXT = FIELDS + ",locations"
 
 
 def request(path="", **params):
@@ -50,7 +50,8 @@ def lookup(seed, select=DETAIL):
     if value.startswith("10."):
         value = "https://doi.org/" + value
     elif not re.fullmatch(r"W\d+", value):
-        hits = search(value)
+        # Resolve one known identity; this is not the paginated literature search.
+        hits = request(search=value, per_page=100, select=FIELDS)["results"]
         same = [w for w in hits if normalized(w["title"]).casefold() == normalized(value).casefold()]
         if len(same) != 1:
             raise ValueError("题名无法唯一匹配，请提供 DOI 或 OpenAlex ID")
@@ -58,8 +59,53 @@ def lookup(seed, select=DETAIL):
     return request("/" + quote(value, safe="/:"), select=select)
 
 
+class SearchResults(list):
+    """List-compatible results with explicit pagination coverage."""
+    def __init__(self, rows, coverage):
+        super().__init__(rows)
+        self.coverage = coverage
+
+
 def search(query):
-    return request(search=query, per_page=8, select=FIELDS)["results"]
+    rows, pages, expected, failure = {}, 0, None, None
+    params = {"search": query, "per_page": 100, "page": 1, "select": FIELDS}
+    cursors = set()
+    try:
+        while True:
+            data = request(**params)
+            pages += 1
+            if expected is None:
+                expected = data["meta"]["count"]
+            if data["meta"]["count"] != expected:
+                raise ValueError("检索分页过程中索引总数发生变化，覆盖待核")
+            if pages == 1 and expected > 10000 and os.getenv("OPENALEX_API_KEY"):
+                params.pop("page")
+                params["cursor"] = "*"
+                cursors.add("*")
+                continue
+            before = len(rows)
+            rows.update((work_id(row), row) for row in data["results"])
+            if len(rows) == expected:
+                break
+            if len(rows) == before or len(rows) > expected:
+                raise ValueError("检索分页返回重复、提前结束或超过索引总数")
+            if "cursor" in params:
+                cursor = data["meta"].get("next_cursor")
+                if not cursor or cursor in cursors:
+                    raise ValueError("检索游标提前终止或重复")
+                cursors.add(cursor)
+                params["cursor"] = cursor
+            elif params["page"] >= 100:
+                raise ValueError("检索超过基本分页窗口，需要 OPENALEX_API_KEY；已保留部分结果")
+            else:
+                params["page"] += 1
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        failure = str(err)
+    coverage = {"query": query, "expected": expected, "returned": len(rows), "pages": pages,
+                "complete": failure is None and expected is not None and len(rows) == expected}
+    if failure:
+        coverage["error"] = failure
+    return SearchResults(list(rows.values()), coverage)
 
 
 def batches(values, size):

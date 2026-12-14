@@ -9,8 +9,10 @@ import gepa
 from gepa.core.adapter import EvaluationBatch
 from gepa.utils.stop_condition import MaxCandidateProposalsStopper, ScoreThresholdStopper
 
-from autoidea.position import prepare_position, write_json
-from autoidea.research import MAX_DIMENSION_SCORE, as_messages
+from autoidea.evidence import write_json
+from autoidea.merit import disposition, scientific_status
+from autoidea.position import position_context, prepare_position
+from autoidea.research import IdeaReview, MAX_DIMENSION_SCORE, as_messages
 from autoidea.scoop import ScoopCheck
 from autoidea.topics import TopicPool, decide
 
@@ -58,13 +60,25 @@ def evidence_gap(review):
         return review.scope_issue
     if review.objective_scores["contribution"] == 0:
         return "相对贡献为 0，请核对 idea 的实质增量。"
+    if scientific_status(review) != "advance":
+        return "科学审查未通过。请核对具体反例、问题价值、实质贡献和独立成文潜力。"
     return ""
 
 
 def selection_score(review):
+    if scientific_status(review) == "reject":
+        return review.score - 3.0
     if evidence_gap(review):
-        return -1.0
+        # Keep scientifically better provisional drafts without passing the
+        # evidence/scope gate or allowing a pending draft to displace a valid one.
+        return review.score - 2.0
     return review.score
+
+
+def rejected_direction(review):
+    # A weak score may be repairable. A demonstrated lack of scientific gain
+    # should end this direction before the writer gets another attempt.
+    return review.assessment and disposition(review.assessment) == "reject"
 
 
 class IdeaAdapter:
@@ -131,7 +145,7 @@ def select_draft(draft, context, adapter, rounds):
     return result.best_candidate["idea"]
 
 
-def refine(out, rounds, draft, brief, workflow, scoop_check=False, candidates=(), seeds=()):
+def refine(out, rounds, draft, brief, workflow, scoop_check=False, candidates=(), seeds=(), *, reading_budget=None, references=()):
     if rounds < 1:
         raise ValueError("返修轮数至少为 1")
     out.mkdir(parents=True, exist_ok=True)
@@ -139,21 +153,28 @@ def refine(out, rounds, draft, brief, workflow, scoop_check=False, candidates=()
     print(f"本次提案返修记录保存到 {run}", flush=True)
     context = {"research_task": brief, "initial_draft_for_scope": draft}
     if scoop_check or candidates:
-        return refine_with_evidence(run, rounds, draft, context, workflow, candidates, seeds)
-    position = prepare_position(run, workflow, brief, draft, seeds)
+        return refine_with_evidence(run, rounds, draft, context, workflow, candidates, seeds,
+                                    reading_budget=reading_budget, references=references)
+    position = prepare_position(run, workflow, brief, draft, seeds, reading_budget=reading_budget, references=references)
     if position["status"] != "located":
-        (run / "idea.md").write_text(draft, encoding="utf-8")
+        (run / "draft.md").write_text(draft, encoding="utf-8")
+        status = "interrupted" if position["status"] == "interrupted" else "insufficient_evidence"
         write_json(run / "result.json", {
-            "status": "insufficient_evidence", "context": context, "selected_topic": None,
+            "status": status, "context": context, "selected_topic": None, "draft_file": "draft.md",
             "max_dimension_score": MAX_DIMENSION_SCORE,
             "revisions": [], "gaps": position["gaps"], "position_file": "research-position.json",
         })
+        if status == "interrupted":
+            raise ValueError(f"科研定位中断，见 {run / 'research-position.json'}")
         print(f"科研位置待补证，原稿已保留。覆盖记录：{run / 'research-position.json'}")
-        return run / "idea.md"
-    context["research_position"] = position
+        return run / "draft.md"
+    context["research_position"] = position_context(position)
     adapter = IdeaAdapter(workflow)
-    winner = select_draft(draft, context, adapter, rounds)
-    path = run / "idea.md"
+    initial = workflow.evaluate({"input": context}, draft)
+    adapter.reviews[draft] = initial
+    winner = draft if rejected_direction(initial) else select_draft(draft, context, adapter, rounds)
+    selected = adapter.reviews[winner]
+    path = run / ("draft.md" if evidence_gap(selected) else "idea.md")
     path.write_text(winner, encoding="utf-8")
     revisions = []
     for parent, child in adapter.attempts:
@@ -162,14 +183,16 @@ def refine(out, rounds, draft, brief, workflow, scoop_check=False, candidates=()
             "draft": child, "review": review._asdict(),
             "accepted": selection_score(review) > selection_score(adapter.reviews[parent]),
         })
-    selected = adapter.reviews[winner]
     report = {
         "writer": workflow.models.generator, "reviewer": workflow.models.reviewer,
         "max_dimension_score": MAX_DIMENSION_SCORE,
-        "context": context, "position_file": "research-position.json",
+        "context": context, "position_file": "research-position.json", "draft_file": path.name,
         "initial_review": adapter.reviews[draft]._asdict(), "revisions": revisions,
     }
-    if evidence_gap(selected):
+    if scientific_status(selected) == "reject":
+        report.update(status="rejected", last_review=selected._asdict())
+        print(f"未通过科学审查，未入选。{evidence_gap(selected)} 工作稿保存在 {path}")
+    elif evidence_gap(selected):
         report.update(status="awaiting_revision", last_review=selected._asdict())
         print(f"返修 {len(revisions)} 轮，证据或相对贡献尚待补充。当前稿已保存到 {path}")
     else:
@@ -197,9 +220,9 @@ def direction_decision(topic, project, history, checker, workflow, revisions):
         audit = checker.supplement(draft, audit, decision)
 
 
-def run_direction(topic, project, checker, workflow, revisions, budget):
-    history = []
-    last_unsuccessful = None
+def run_direction(topic, project, checker, workflow, revisions, budget, *, history=None,
+                  last_unsuccessful=None, pending_draft=None):
+    history = list(history or [])
     stop = None
     context = {**project, "initial_draft_for_scope": topic["seed"]}
     if topic["id"] != "T1":
@@ -209,8 +232,11 @@ def run_direction(topic, project, checker, workflow, revisions, budget):
         incumbent = topic["draft"]
         decision = direction_decision(topic, project, history, checker, workflow, revisions)
         if decision["action"] != "keep":
-            return {"retire": "retired", "park": "parked", "investigate": "insufficient_evidence"}[decision["action"]]
-        if stop and revisions[-1]["shared_checks"] != [a["check_id"] for a in history]:
+            return {"retire": "retired", "decline": "declined", "park": "parked",
+                    "investigate": "insufficient_evidence"}[decision["action"]]
+        if (stop or len(revisions) >= budget) and revisions and (
+                revisions[-1]["topic_id"] != topic["id"]
+                or revisions[-1]["shared_checks"] != [a["check_id"] for a in history]):
             # A follow-up search changed the evidence after the last same-evidence
             # comparison. A previous perfect score can no longer finalize this draft.
             if len(revisions) >= budget:
@@ -218,22 +244,32 @@ def run_direction(topic, project, checker, workflow, revisions, budget):
             stop = None
         if len(revisions) >= budget and "review" not in topic:
             return "awaiting_revision"
-        if stop or len(revisions) >= budget:
-            if evidence_gap(adapter.reviews[incumbent]):
-                return "awaiting_revision"
-            return stop or "round_limit"
-
         before = {**context, "claim_checks": list(history)}
-        review = workflow.evaluate({"input": before}, incumbent)
+        finished = stop or len(revisions) >= budget
+        review = IdeaReview(**topic["review"]) if finished else workflow.evaluate({"input": before}, incumbent)
         topic["review"] = review._asdict()
+        if rejected_direction(review):
+            check = review.assessment
+            topic["decisions"].append({
+                **topic["decisions"][-1], "action": "decline", "by": "scientific_review",
+                "basis": {"source": "draft", "quote": decision["claim"]},
+                "reason": " ".join(check[k] for k in ("residual", "counterexample", "decision")),
+                "next_step": "换一个仍有独立预测和实质影响的问题。",
+            })
+            return "declined"
         gap = evidence_gap(review)
+        if finished:
+            return "awaiting_revision" if gap else (stop or "round_limit")
         if review.score == 1.0 and not gap:
             return "perfect_review"
         material = {"context": before, "current_draft": incumbent, "direction_decision": decision,
                     "feedback": "\n".join(filter(None, [review.feedback, gap]))}
         if last_unsuccessful:
             material["last_unsuccessful_revision"] = last_unsuccessful
-        proposed = workflow.generate(as_messages(REVISE, json.dumps(material, ensure_ascii=False)))
+        if pending_draft is not None:
+            proposed, pending_draft = pending_draft, None
+        else:
+            proposed = workflow.generate(as_messages(REVISE, json.dumps(material, ensure_ascii=False)))
         updated = checker.check(proposed, project["research_task"])
         if updated not in history:
             history.append(updated)
@@ -260,7 +296,7 @@ def run_direction(topic, project, checker, workflow, revisions, budget):
             stop = "unchanged_draft"
         elif len(revisions) >= budget:
             stop = "round_limit"
-        if stop and winner == incumbent and before == shared:
+        if stop and winner == incumbent and before == shared and not rejected_direction(selected):
             return "awaiting_revision" if evidence_gap(selected) else stop
         # A changed claim or additional counterevidence gets a direction decision
         # even when there is no remaining budget to write another revision.
@@ -270,7 +306,7 @@ def run_direction(topic, project, checker, workflow, revisions, budget):
             last_unsuccessful = None
 
 
-def refine_with_evidence(run, rounds, draft, context, workflow, candidates, seeds):
+def refine_with_evidence(run, rounds, draft, context, workflow, candidates, seeds, *, reading_budget=None, references=()):
     checker = ScoopCheck(workflow.models)
     pool = TopicPool(draft, candidates)
     report = {"started_at": datetime.now(timezone.utc).isoformat(), "context": context,
@@ -279,7 +315,6 @@ def refine_with_evidence(run, rounds, draft, context, workflow, candidates, seed
               "topics": pool.entries, "switches": [], "selected_topic": None,
               "revisions": [], "status": "in_progress"}
     topic = pool.entries[0]
-    path = run / "idea.md"
     try:
         while topic is not None:
             topic["status"] = "active"
@@ -287,21 +322,27 @@ def refine_with_evidence(run, rounds, draft, context, workflow, candidates, seed
             closed = [{"topic_id": t["id"], "action": t["decisions"][-1]["action"],
                        "claim": t["decisions"][-1]["claim"], "reason": t["decisions"][-1]["reason"],
                        "basis": t["decisions"][-1]["basis"]}
-                      for t in pool.entries if t["status"] in {"retired", "parked"}]
+                      for t in pool.entries if t["status"] in {"retired", "parked", "declined"}]
             position_dir = run / topic["id"]
-            position = prepare_position(position_dir, workflow, context["research_task"], topic["seed"], seeds)
+            position = prepare_position(position_dir, workflow, context["research_task"], topic["seed"], seeds,
+                                        reading_budget=reading_budget, references=references)
             topic["position_file"] = f"{topic['id']}/research-position.json"
-            project = {**context, "closed_directions": closed, "research_position": position}
+            if position["status"] == "interrupted":
+                topic["status"] = "interrupted"
+                raise ValueError(f"科研定位中断，见 {run / topic['position_file']}")
+            project = {**context, "closed_directions": closed, "research_position": position_context(position)}
             status = "insufficient_evidence"
             if position["status"] == "located":
                 status = run_direction(topic, project, checker, workflow, report["revisions"], rounds)
-            if status in {"retired", "parked"}:
+            if status in {"retired", "parked", "declined"}:
                 topic["status"] = status
                 reason = topic["decisions"][-1]["reason"]
                 print(f"{topic['id']} 退出本轮，原因：{reason}", flush=True)
                 write_json(run / "scoop-check.json", checker.snapshot())
                 write_json(run / "result.json", report)
-                following = pool.next_after_exit(workflow, project)
+                if pool.auto_fill:
+                    report["discovery_file"] = "discovery.json"
+                following = pool.next_after_exit(run, workflow, project)
                 report["switches"].append({"from": topic["id"], "to": following["id"] if following else None,
                                            "reason": reason})
                 topic = following
@@ -321,6 +362,8 @@ def refine_with_evidence(run, rounds, draft, context, workflow, candidates, seed
                 label = "入选提案"
             if "review" in topic:
                 report["selected_review" if report["selected_topic"] else "last_review"] = topic["review"]
+            path = run / ("idea.md" if report["selected_topic"] else "draft.md")
+            report["draft_file"] = path.name
             path.write_text(topic["draft"], encoding="utf-8")
             print(f"查新返修结束（{status}），{label}：{path}")
             return path

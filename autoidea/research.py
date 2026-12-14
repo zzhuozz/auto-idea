@@ -3,6 +3,8 @@
 import json
 from typing import NamedTuple
 
+from autoidea.merit import CRITIQUE, disposition
+
 
 DIMENSIONS = {
     "relevance": "问题价值：如果结论成立，谁会据此改变判断或做法？",
@@ -182,8 +184,8 @@ feedback 用中文，约 600–1000 字，按核心主张、前作与增量、�
 每个关键扣分对应稿件原句或具体设计，引用输入编号或论文名。若多项扣分来自同一缺口，明确指出共同原因。
 各项写出当前档的依据和升到下一档所缺的具体条件。5 分说明为何已满足该项最高档判据。
 自然语言引号用「」。若逐字引文含英文双引号，按 JSON 标准转义。只返回结论和核对依据。
-{"scores": {"relevance": 3, "contribution": 3, "feasibility": 4, "falsifiability": 3, "paper_sufficiency": 2}, "contribution_checks": {"innovation": 3, "novelty": 2, "distinction": 4}, "evidence_issue": null, "scope_issue": null, "writing_notes": null, "feedback": "结构示例，实际各分数按 idea 和证据填写"}
-""" + "\n" + SCORE_SCALE
+{"assessment": {}, "scores": {"relevance": 3, "contribution": 3, "feasibility": 4, "falsifiability": 3, "paper_sufficiency": 2}, "contribution_checks": {"innovation": 3, "novelty": 2, "distinction": 4}, "evidence_issue": null, "scope_issue": null, "writing_notes": null, "feedback": "结构示例，实际各分数按 idea 和证据填写"}
+""" + "\n" + SCORE_SCALE + "\n" + CRITIQUE + "输出 JSON 的 assessment 必须完整填写，不允许留空。\n"
 
 DESIGN_JUDGE = """你负责为跨题生成指令训练评价产出的 idea 的科学价值。
 研究范围覆盖 AI 各领域，按任务目标与科学增量判断。
@@ -209,8 +211,8 @@ brief 是一条任务及可能附带的论文材料，proposal 是当前候选�
 scores 恰含 relevance、contribution、feasibility、falsifiability、paper_sufficiency。分别评价问题重要性、创新性与贡献、核心可实现性、可检验性及研究结果的成文分量。
 feedback 开头注明「训练用 idea 评分」，点出科学优势、科学风险和可复用的改进原则。
 对尚未核查的首创性与投稿水平保持待定。只返回 JSON。
-{"scores": {"relevance": 3, "contribution": 2, "feasibility": 4, "falsifiability": 3, "paper_sufficiency": 2}, "scope_issue": null, "writing_notes": null, "feedback": "训练用 idea 评分。按 idea 给出判据与科学风险"}
-""" + "\n" + SCORE_SCALE
+{"assessment": {}, "scores": {"relevance": 3, "contribution": 2, "feasibility": 4, "falsifiability": 3, "paper_sufficiency": 2}, "scope_issue": null, "writing_notes": null, "feedback": "训练用 idea 评分。按 idea 给出判据与科学风险"}
+""" + "\n" + SCORE_SCALE + "\n" + CRITIQUE + "输出 JSON 的 assessment 必须完整填写，不允许留空。\n"
 
 
 def as_messages(system, user):
@@ -240,19 +242,30 @@ class IdeaReview(NamedTuple):
     evidence_issue: str | None = None
     writing_notes: str | None = None
     scope_issue: str | None = None
+    assessment: dict | None = None
 
 
 class ResearchWorkflow:
     """The generation and review operations shared by the CLI and GEPA."""
 
-    def __init__(self, models, framework):
+    def __init__(self, models, framework, *, strategy="", research_map=None, mechanism_first=None):
         self.models = models
         self.framework = framework
+        self.strategy = strategy
+        self.research_map = research_map
+        self.mechanism_first = ((research_map or {}).get("mechanism_first", False)
+                                if mechanism_first is None else mechanism_first)
 
     def generate(self, messages):
         # Generation and revision share the same fixed research framework.
         system, *context = messages
         instruction = system["content"]
+        if self.mechanism_first:
+            instruction += (
+                "\n用 mechanism_context 中的反例检验方案。先交代已有原理能直接推出什么，"
+                "再写出本题缺失的条件、新的推导或可执行干预及其独立预测。"
+                "若简单对照已能解释现象，明确缩小或放弃主张。构思和审查意见不能充当实测证据。"
+            )
         if self.framework not in instruction:
             instruction = instruction + "\n\n" + self.framework
         if REFERENCE_REQUIREMENTS not in instruction:
@@ -261,6 +274,12 @@ class ResearchWorkflow:
             instruction += "\n\n" + CORE_REFERENCE_REQUIREMENTS
         if PAPER_SCOPE_REQUIREMENTS.strip() not in instruction:
             instruction += "\n\n" + PAPER_SCOPE_REQUIREMENTS
+        instruction += (
+            "\n\n把用户规定的正确行为、状态分类和标准实现交给所有对照。"
+            "指出还剩什么能改变研究判断的分歧。仅有未见过的条件排列时，明确放弃。"
+            "若有 research_position.selected_idea，围绕其核心假设、竞争解释和不同预测展开。"
+            "不许把定位中的简单基线、业务规则或附带测试改写成主贡献。"
+        )
         return self.models.complete(
             self.models.generator, [{**system, "content": instruction}, *context]
         )
@@ -283,7 +302,8 @@ class ResearchWorkflow:
         for attempt in range(2):
             reply = self.models.complete(self.models.reviewer, messages)
             try:
-                return parse_review(reply, check_position=not design_only, evidence_note=evidence_note)
+                return parse_review(reply, check_position=not design_only, evidence_note=evidence_note,
+                                    require_assessment=True)
             except ValueError as err:
                 if attempt:
                     raise
@@ -299,7 +319,7 @@ class ResearchWorkflow:
                 ]
 
 
-def parse_review(reply, *, check_position=False, evidence_note=""):
+def parse_review(reply, *, check_position=False, evidence_note="", require_assessment=False):
     lines = reply.strip().splitlines()
     if len(lines) >= 3 and lines[0].startswith("```") and lines[-1].strip() == "```":
         reply = "\n".join(lines[1:-1])
@@ -331,6 +351,13 @@ def parse_review(reply, *, check_position=False, evidence_note=""):
     if not isinstance(feedback, str) or not feedback.strip():
         raise ValueError("评审缺少具体的文字反馈")
     notes = []
+    assessment = data.get("assessment")
+    if require_assessment or assessment is not None:
+        outcome = disposition(assessment)
+        if outcome == "pending" and not evidence_issue:
+            evidence_issue = assessment["decision"]
+        notes.extend([f"扣除常规做法后。{assessment['residual']}",
+                      f"反例检验。{assessment['counterexample']}", f"投入判断。{assessment['decision']}"])
     if evidence_issue:
         notes.append(f"科学判断待补证据。{evidence_issue.strip()}")
     if scope_issue:
@@ -343,4 +370,4 @@ def parse_review(reply, *, check_position=False, evidence_note=""):
     if checks:
         details += "。\n" + "，".join(f"{CONTRIBUTION_CHECKS[k]} {v}/{MAX_DIMENSION_SCORE}" for k, v in checks.items())
     return IdeaReview(sum(scores.values()) / (MAX_DIMENSION_SCORE * len(scores)), details + "。\n" + feedback,
-                      {**scores, **checks}, evidence_issue, writing_notes, scope_issue)
+                      {**scores, **checks}, evidence_issue, writing_notes, scope_issue, assessment)

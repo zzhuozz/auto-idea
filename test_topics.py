@@ -14,27 +14,27 @@ from autoidea.refinement import REVISE
 from autoidea.research import DIMENSIONS
 from test_workflow import scored_reply
 from autoidea.scoop import AXES, COMPARE, PLAN, RANK
-from autoidea.topics import ALTERNATIVES, DECIDE
+from autoidea.topics import DECIDE
 
 
-OLD = "# 提问时机\n检验提问与展示。"
-NEXT = "# 选择放宽哪项约束\n检验相同预算下的修复选择。"
-QUOTE = "The policy learns when to ask or recommend."
+OLD = "# 分类方法\n检验不同分类器。"
+NEXT = "# 比较特征缩放\n检验相同预算下的处理策略。"
+QUOTE = "The baseline compares feature scaling methods."
 LINK = "https://doi.org/10.1234/policy"
-BRIEF = "只有匿名日志和固定库存。"
+BRIEF = "使用公开分类数据和固定训练预算。"
 
 
 def verdict(data, action):
     claim = data["draft"].splitlines()[0]
     answer = {"action": action, "claim": claim, "basis": None, "queries": [],
-              "reason": "等预算对照可以区分预测。", "next_step": "比较两种策略在同一库存上的配对差值。"}
+              "reason": "等预算对照可以区分预测。", "next_step": "比较两种策略在同一数据集上的配对差值。"}
     if action == "retire":
         answer.update(reason="核心动作和预测已被前作覆盖，现有设置没有额外可区分的预测。",
                       basis={"source": "S1", "quote": QUOTE})
     if action == "park":
-        answer.update(reason="需要随机干预，当前项目仅有日志。", basis={"source": "project", "quote": "只有匿名日志"})
+        answer.update(reason="需要额外训练，当前项目训练预算固定。", basis={"source": "project", "quote": "固定训练预算"})
     if action == "investigate":
-        answer.update(reason="缺是否有同反馈预算比较的证据。", queries=["matched feedback cost"])
+        answer.update(reason="缺是否有同训练预算比较的证据。", queries=["matched training cost"])
     return answer
 
 
@@ -58,7 +58,7 @@ class TopicLoopTest(unittest.TestCase):
             if system == PLAN:
                 events.append(("check", data["draft"]))
                 return json.dumps({"claims": [{"claim": data["draft"].splitlines()[0],
-                    "queries": ["ask or recommend", "query repair", "preference interaction"]}]})
+                    "queries": ["classification baseline", "feature scaling", "training data"]}]})
             if system == RANK:
                 return json.dumps({"ids": [p["id"] for p in data["papers"]][:1]})
             if system == COMPARE:
@@ -70,24 +70,28 @@ class TopicLoopTest(unittest.TestCase):
                 self.assertEqual(data["research_preferences"], app.read_prompt(app.FRAMEWORK))
                 events.append(("gate", data))
                 return json.dumps(gate(data))
-            if system.startswith(ALTERNATIVES):
-                self.assertTrue(use_generated)
-                events.append(("pool", data))
-                return json.dumps({"drafts": alternatives})
             if system.startswith(REVISE):
                 events.append(("revise", data))
                 self.assertIsNotNone(rewrite)
                 return rewrite(data)
             self.assertEqual(model, "judge")
             events.append(("review", data))
-            points = 5 if LINK in data["proposal"] else 1
-            return scored_reply(dict.fromkeys(DIMENSIONS, points), "请增加同等反馈对照。")
+            points = 5 if LINK in data["proposal"] else 3
+            return scored_reply(dict.fromkeys(DIMENSIONS, points), "请增加同等训练预算对照。")
 
         paper = {"title": "Prior policy", "url": LINK, "doi": "10.1234/policy", "abstract": QUOTE}
         def records(query):
             return [paper] if search is None or search(query) else []
 
-        with patch("autoidea.refinement.prepare_position", return_value={"status": "located"}), \
+        def shortlist(run, workflow, task, cards, gaps, *, closed, initial_state=None):
+            self.assertTrue(use_generated)
+            events.append(("pool", closed))
+            return {"selected": bool(alternatives), "rounds": [
+                {"eligible": list(range(len(alternatives))), "candidates": alternatives}]}
+
+        with patch("autoidea.refinement.prepare_position", return_value={"status": "located", "cards": {}}), \
+             patch("autoidea.topics.discover", side_effect=shortlist), \
+             patch("autoidea.topics.short_draft", side_effect=lambda text, cards: text), \
              patch.object(app, "Models") as factory, patch.object(sys, "argv", args), redirect_stdout(io.StringIO()), \
              patch("autoidea.literature.semantic_scholar", side_effect=records), \
              patch("autoidea.literature.openalex", return_value=[]):
@@ -123,6 +127,21 @@ class TopicLoopTest(unittest.TestCase):
             self.assertEqual((report["selected_topic"], report["switches"][0]["to"]), ("T2", "T2"))
             self.assertEqual([r["topic_id"] for r in report["revisions"]], ["T2"])
 
+    def test_decline_trivial_direction_without_claiming_prior_work_covered_it(self):
+        def gate(data):
+            if data["draft"] == OLD:
+                decision = verdict(data, "decline")
+                decision.update(basis={"source": "draft", "quote": decision["claim"]},
+                                reason="仅比较两个预先规定的动作，未提出独立的分叉预测。")
+                return decision
+            self.assertEqual(data["project"]["closed_directions"][0]["action"], "decline")
+            return verdict(data, "keep")
+
+        with tempfile.TemporaryDirectory() as folder:
+            _, report, events = self.exercise(Path(folder), gate, [NEXT], rewrite=lambda d: NEXT + "\n" + LINK)
+            self.assertEqual([t["status"] for t in report["topics"]], ["declined", "selected"])
+            self.assertEqual([d["current_draft"] for op, d in events if op == "revise"], [NEXT])
+
     def test_rechecks_changed_draft_at_budget_boundary_and_exhausts_finite_pool(self):
         def gate(data):
             if data["draft"] == OLD:
@@ -148,13 +167,13 @@ class TopicLoopTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             run, report, events = self.exercise(Path(folder), gate, rewrite=lambda d: d["current_draft"],
-                search=lambda query: query == "matched feedback cost")
+                search=lambda query: query == "matched training cost")
             actions = [d["action"] for d in report["topics"][0]["decisions"]]
             self.assertEqual(actions, ["investigate", "keep"])
             self.assertEqual(report["status"], "unchanged_draft")
             self.assertEqual(report["selected_topic"], "T1")
             snapshot = json.loads((run / "scoop-check.json").read_text())
-            self.assertEqual(snapshot["checks"][-1]["additional_queries"], ["matched feedback cost"])
+            self.assertEqual(snapshot["checks"][-1]["additional_queries"], ["matched training cost"])
             self.assertEqual([op for op, _ in events if op in ("gate", "revise")], ["gate", "gate", "revise"])
 
     def test_direction_gate_runs_again_before_another_edit_of_the_same_topic(self):
@@ -196,4 +215,5 @@ class TopicLoopTest(unittest.TestCase):
             self.assertEqual(report["status"], "awaiting_revision")
             self.assertEqual(report["pending_topic"], "T2")
             self.assertIsNone(report["selected_topic"])
-            self.assertEqual((run / "idea.md").read_text(), NEXT)
+            self.assertEqual((run / "draft.md").read_text(), NEXT)
+            self.assertFalse((run / "idea.md").exists())

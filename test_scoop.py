@@ -24,6 +24,41 @@ def article(title, idx):
 
 
 class ScoopTest(unittest.TestCase):
+    def test_explicit_sources_are_all_reviewed_without_relevance_reranking(self):
+        models = Mock(generator="writer", reviewer="reviewer")
+        models.complete.return_value = json.dumps({"matches": []})
+        checker = ScoopCheck(models)
+        for name in ["SourceAlpha", "SourceBeta", "SourceGamma", "SourceDelta"]:
+            checker.literature.register({"title": name, "url": "https://example.org/"+name,
+                "lookup_names": [name], "provided_passages": {"pdf-p2": "A verified methods section."}}, "ProvidedPDF")
+        with patch("autoidea.literature.fetch") as network:
+            record = checker.check_claim({"claim": "diagnostic claim", "queries": ["SourceAlpha SourceBeta SourceGamma SourceDelta methods"]})
+        network.assert_not_called()
+        self.assertEqual(record["required_sources"], ["S1", "S2", "S3", "S4"])
+        self.assertEqual(models.complete.call_count, 1)
+        self.assertEqual(models.complete.call_args.args[1][0]["content"], COMPARE)
+
+    def test_known_sources_bypass_keyword_rate_limits_and_keep_pdf_locations(self):
+        catalog = Literature()
+        pid = catalog.register({"title": "AWARE-US", "arxiv": "2601.02643", "url": "https://arxiv.org/abs/2601.02643",
+            "lookup_names": ["AWARE-US"], "provided_passages": {"pdf-p19": "Oracle agreement is measured on comparable instances."},
+            "passage_urls": {"pdf-p19": "https://arxiv.org/pdf/2601.02643#page=19"}}, "ProvidedPDF")
+        with patch("autoidea.literature.fetch") as network:
+            result = catalog.search("AWARE-US 2601.02643 Appendix A.2 A.3 A.4")
+            self.assertEqual(result["hits"]["KnownSource"], [pid])
+            self.assertEqual(catalog.passages(pid, ["metrics"])["pdf-p19"], "Oracle agreement is measured on comparable instances.")
+            network.assert_not_called()
+
+    def test_arxiv_identifier_resolves_directly_without_keyword_search(self):
+        html = '<meta name="citation_title" content="Known Paper"><meta name="citation_abstract" content="Verified abstract."><meta name="citation_date" content="2026/01/01">'
+        with patch("autoidea.literature.fetch", return_value=html) as network:
+            catalog = Literature()
+            result = catalog.search("Read arXiv:2601.02643 appendix evaluation")
+            self.assertEqual(result["hits"]["KnownSource"], ["S1"])
+            catalog.search("2601.02643 methods")
+            network.assert_called_once_with("https://arxiv.org/abs/2601.02643")
+            self.assertEqual(catalog.papers["S1"]["title"], "Known Paper")
+
     def test_indexes_merge_and_body_retains_provenance(self):
         def fetch(url, params=None):
             if "semanticscholar" in url:
@@ -62,7 +97,8 @@ class ScoopTest(unittest.TestCase):
                     return complete(model, messages)
                 data = json.loads(messages[1]["content"])
                 keep = any(c["matches"] for c in data["active_check"]["claims"])
-                return json.dumps({"action": "keep" if keep else "investigate", "claim": data["draft"],
+                claim = next((c["claim"] for c in data["active_check"]["claims"] if c["matches"]), data["draft"])
+                return json.dumps({"action": "keep" if keep else "investigate", "claim": claim,
                                    "reason": "核对前作", "next_step": "检验公平反馈条件",
                                    "basis": None, "queries": [] if keep else ["matched feedback comparison"]})
 
@@ -70,7 +106,8 @@ class ScoopTest(unittest.TestCase):
             with patch.object(sys, "argv", ["auto-idea", "refine", str(seed), "--scoop-check",
                                             "--rounds", "1", "--out", tmp]), redirect_stdout(io.StringIO()):
                 app.main()
-            winner, = root.glob("refine-*/idea.md")
+            result, = root.glob("refine-*/result.json")
+            winner = result.with_name(json.loads(result.read_text())["draft_file"])
             self.assertEqual(seed.read_text(), "首创反馈询问")
             return (winner.read_text(), json.loads(winner.with_name("scoop-check.json").read_text()),
                     json.loads(winner.with_name("result.json").read_text()))
@@ -140,17 +177,17 @@ class ScoopTest(unittest.TestCase):
         models = Mock()
         models.complete.side_effect = [json.dumps({"ids": ["S1"]}), json.dumps({"matches": []})]
         checker = ScoopCheck(models)
-        claim = {"claim": "反馈机会", "queries": ["feedback"]}
+        claim = {"claim": "数据划分", "queries": ["feedback"]}
         with patch("autoidea.literature.semantic_scholar", side_effect=[TimeoutError("timeout"), [article("A", 1)]]) as s2, \
              patch("autoidea.literature.openalex", return_value=[]) as oa:
-            audit = checker.record("反馈机会", [checker.check_claim(claim)], "bounded_search")
-            updated = checker.supplement("反馈机会", audit, claim)
+            audit = checker.record("数据划分", [checker.check_claim(claim)], "bounded_search")
+            updated = checker.supplement("数据划分", audit, claim)
         self.assertIn("Semantic Scholar", audit["claims"][0]["failed_sources"][0])
         self.assertEqual(updated["claims"][-1]["retrieved"], 1)
         self.assertEqual((s2.call_count, oa.call_count), (2, 1))
 
     def test_citation_formatting_does_not_change_a_supported_idea_score(self):
-        evidence = {"check_id": 1, "claims": [{"matches": [{"url": "https://doi.org/10.1234/1",
+        evidence = {"check_id": 1, "claims": [{"claim": "首创反馈询问", "matches": [{"url": "https://doi.org/10.1234/1",
                                                              "evidence_url": "https://example.org/1"}]}]}
         for linked in (True, False):
             revised = "补上等预算基线。" + ("[前作](https://doi.org/10.1234/1)" if linked else "")

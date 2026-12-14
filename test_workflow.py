@@ -17,12 +17,28 @@ from autoidea.research import CONTRIBUTION_CHECKS, DIMENSIONS, ResearchWorkflow,
 
 
 REFERENCE = {"title": "Closest Baseline", "url": "https://doi.org/10.1234/baseline", "passage_urls": {}}
-LOCATED_POSITION = {"status": "located", "position": {"closest": "W1"}, "cards": {"W1": REFERENCE}}
-REFERENCE_SENTENCE = f"\n沿用 [Closest Baseline]({REFERENCE['url']}) 的等反馈对照。"
+HYPOTHESIS = {"question": "固定数据划分后模型差异是否仍然存在？",
+              "anchor": {"paper": "W1", "field": "contribution"},
+              "observation": "测试样例使用了不同的数据划分。",
+              "assumption": "模型结构造成准确率差异。",
+              "insight": "需要控制数据划分后再比较模型。",
+              "alternative": "差异来自样本组成。",
+              "prediction": "统一留出集后两种解释产生不同预测。",
+              "probe": "在同一留出集上比较。",
+              "stakes": "决定优先核对数据还是模型。"}
+LOCATED_POSITION = {"status": "located", "position": {"closest": "W1"}, "cards": {"W1": REFERENCE},
+                    "selected_idea": HYPOTHESIS}
+ASSESSMENT = {"gain": "empirical", "impact": "meaningful", "stress": "survives",
+              "residual": "区分模型与数据划分的影响。",
+              "counterexample": "同一数据划分下仍可比较不同模型。",
+              "decision": "决定核对模型还是数据。"}
+REFERENCE_SENTENCE = f"\n沿用 [Closest Baseline]({REFERENCE['url']}) 的固定数据划分对照。"
 
 
-def scored_reply(scores, feedback, *, contribution_checks=None, evidence_issue=None, writing_notes=None, scope_issue=None):
+def scored_reply(scores, feedback, *, contribution_checks=None, evidence_issue=None, writing_notes=None,
+                 scope_issue=None, assessment=ASSESSMENT):
     return json.dumps({
+        "assessment": assessment,
         "scores": scores,
         "contribution_checks": contribution_checks or dict.fromkeys(CONTRIBUTION_CHECKS, scores["contribution"]),
         "evidence_issue": evidence_issue,
@@ -33,7 +49,7 @@ def scored_reply(scores, feedback, *, contribution_checks=None, evidence_issue=N
 
 
 class WorkflowTest(unittest.TestCase):
-    def test_newapi_profile_routes_credentials_and_requests_xhigh(self):
+    def test_hybrid_profile_routes_gemini_api_and_chatgpt_reviewer(self):
         calls = []
 
         def respond(request):
@@ -48,27 +64,64 @@ class WorkflowTest(unittest.TestCase):
 
         env = {"NEWAPI_BASE_URL": "https://newapi.example.invalid/v1", "NEWAPI_KEY": "test-gemini", "OPUS_KEY": "test-opus",
                "OPENAI_API_KEY": "unused", "OPENAI_BASE_URL": "http://unused.invalid/v1"}
-        with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        with tempfile.TemporaryDirectory() as tmp, httpx.Client(transport=httpx.MockTransport(respond)) as http:
+            env["AUTO_IDEA_USAGE_LOG"] = str(Path(tmp) / "usage.jsonl")
             def client(**kwargs):
+                self.assertEqual(kwargs["api_key"], "test-gemini")
+                self.assertEqual(kwargs["max_retries"], 0)
                 return OpenAI(http_client=http, **kwargs)
 
-            with patch.dict("os.environ", env), patch.object(models, "OpenAI", side_effect=client):
+            with patch.dict("os.environ", env), patch.object(models, "OpenAI", side_effect=client), \
+                 patch.object(models, "CodexTextClient") as codex_factory:
+                codex = codex_factory.return_value
+                codex.complete.return_value = "OK"
+                codex.last_usage = {"input_tokens": 42, "output_tokens": 2}
+                codex.last_thread_id = "offline-review"
                 selected = models.Models("newapi")
                 messages = [{"role": "user", "content": "材料"}]
                 selected.complete(selected.generator, messages)
                 selected.complete(selected.reviewer, messages)
                 selected.reflect("训练反馈")
+                self.assertEqual(selected.reviewer, "gpt-6.3-astra")
+                self.assertEqual(selected.reflector, selected.reviewer)
+                codex_factory.assert_called_once_with(model="gpt-6.3-astra")
+                self.assertEqual(codex.complete.call_count, 2)
+                reflected = codex.complete.call_args.args[0]
+                self.assertEqual([m["role"] for m in reflected], ["system", "user"])
+                self.assertEqual(reflected[-1]["content"], "训练反馈")
+                records = [json.loads(line) for line in Path(env["AUTO_IDEA_USAGE_LOG"]).read_text().splitlines()]
+                self.assertEqual([r["backend"] for r in records],
+                                 ["openai-compatible-api", "codex-chatgpt", "codex-chatgpt"])
+                self.assertTrue(all(r["reasoning_effort"] == "xhigh" for r in records))
         endpoint = "https://newapi.example.invalid/v1/chat/completions"
-        self.assertEqual(calls, [(endpoint, "gemini-4-neon", "Bearer test-gemini", "xhigh"),
-                                 (endpoint, "claude-opus-5-5", "Bearer test-opus", "xhigh"),
-                                 (endpoint, "claude-opus-5-5", "Bearer test-opus", "xhigh")])
+        self.assertEqual(calls, [(endpoint, "gemini-4-neon", "Bearer test-gemini", "xhigh")])
+
+    def test_truncated_api_answer_keeps_reported_usage(self):
+        def respond(request):
+            return httpx.Response(200, json={
+                "id": "truncated", "object": "chat.completion", "created": 0, "model": "writer",
+                "choices": [{"index": 0, "finish_reason": "length",
+                             "message": {"role": "assistant", "content": "partial"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+            })
+        with tempfile.TemporaryDirectory() as tmp, httpx.Client(transport=httpx.MockTransport(respond)) as http:
+            env = {"AUTO_IDEA_MODEL": "writer", "AUTO_IDEA_USAGE_LOG": str(Path(tmp) / "usage.jsonl")}
+            client = OpenAI(api_key="offline", http_client=http)
+            with patch.dict("os.environ", env), patch.object(models, "OpenAI", return_value=client):
+                selected = models.Models()
+                with self.assertRaisesRegex(ValueError, "截断"):
+                    selected.complete("writer", [{"role": "user", "content": "material"}])
+            record = json.loads(Path(env["AUTO_IDEA_USAGE_LOG"]).read_text())
+            self.assertEqual(record["status"], "error")
+            self.assertEqual(record["usage"]["completion_tokens"], 20)
+            self.assertEqual(record["request_id"], "truncated")
 
     def test_optimize_then_generate(self):
         reflections = []
         writer_inputs = []
         judge_inputs = []
         framework = app.read_prompt(app.FRAMEWORK)
-        replacement = "请比较配对样本，预先定义否证条件。"
+        replacement = "## 如何发现问题\n请比较配对样本，预先定义否证条件。\n\n## 正文\n写出预期差异。"
 
         def respond(request):
             payload = json.loads(request.content)
@@ -131,8 +184,9 @@ class WorkflowTest(unittest.TestCase):
                 generate = ["auto-idea", "generate", "新任务", "--out", tmp, "--prompt", str(winner),
                             "--paper", str(paper_a), "--paper", str(paper_b), "--save", str(saved)]
                 with patch("sys.argv", generate), redirect_stdout(output), \
-                     patch.object(app, "prepare_position", return_value=LOCATED_POSITION):
+                     patch.object(app, "prepare_position", return_value=LOCATED_POSITION) as locate:
                     app.main()
+                self.assertEqual(locate.call_args.args[1].strategy, "请比较配对样本，预先定义否证条件。")
                 self.assertIn("配对对照方案", output.getvalue())
                 self.assertIn("综合分 1.000", output.getvalue())
                 self.assertEqual(saved.read_text(), "配对对照方案" + REFERENCE_SENTENCE + "\n")
@@ -147,7 +201,7 @@ class WorkflowTest(unittest.TestCase):
         tied = "# 图像分类\n将同一项贡献换一种表述。"
         improved = "# 图像分类\n在统一的留出集上比较准确率。\n```text\n主指标\n```" + REFERENCE_SENTENCE
         drafts = iter([tied, improved, seed])
-        values = {seed: [1, 0, 2, 1, 1], tied: [1, 0, 2, 1, 1], improved: [1, 1, 2, 2, 2]}
+        values = {seed: [1, 0, 2, 1, 1], tied: [1, 0, 2, 1, 1], improved: [3, 3, 2, 2, 3]}
         writer_calls, judge_calls = [], []
 
         def complete(model, messages):
@@ -166,10 +220,10 @@ class WorkflowTest(unittest.TestCase):
             source = root / "idea.md"
             source.write_text(seed)
             paper = root / "paper.md"
-            paper.write_text("各组使用同样的数据划分。")
+            paper.write_text("各组的数据划分应相同。")
             api = factory.return_value
             api.generator, api.reviewer, api.complete.side_effect = "writer", "judge", complete
-            args = ["auto-idea", "refine", str(source), "--rounds", "3", "--brief", "固定训练预算",
+            args = ["auto-idea", "refine", str(source), "--rounds", "3", "--brief", "控制数据集",
                     "--paper", str(paper), "--out", str(root)]
             with patch("sys.argv", args), redirect_stdout(io.StringIO()), \
                  patch("autoidea.refinement.prepare_position", return_value=LOCATED_POSITION):
@@ -186,7 +240,7 @@ class WorkflowTest(unittest.TestCase):
             for context in [w["context"] for w in writer_calls] + [j["brief"] for j in judge_calls]:
                 self.assertEqual(context["initial_draft_for_scope"], seed)
                 task = json.loads(context["research_task"])
-                self.assertEqual(task["brief"], "固定训练预算")
+                self.assertEqual(task["brief"], "控制数据集")
                 self.assertEqual(task["papers"][0]["text"], paper.read_text())
 
     def test_only_full_marks_stop_before_revision(self):
@@ -289,7 +343,7 @@ class WorkflowTest(unittest.TestCase):
 
     def test_writing_advice_does_not_trigger_another_idea_revision(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(app, "Models") as factory:
-            draft = "同一库存下替换已核定的范围，判断错误来自理解还是推荐。"
+            draft = "同一数据集下调整特征缩放，判断差异来自预处理还是分类器。"
             root = Path(tmp)
             source = root / "idea.md"
             source.write_text(draft)

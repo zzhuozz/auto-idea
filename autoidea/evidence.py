@@ -4,6 +4,12 @@ import json
 from pathlib import Path
 
 
+def write_json(path, value):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
 def research_input(brief, papers):
     if not isinstance(brief, str) or not brief.strip():
         raise ValueError("研究方向必须是非空字符串")

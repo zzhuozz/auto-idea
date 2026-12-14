@@ -97,7 +97,7 @@ def structured(models, model, instruction, material, validate):
             return data
         except (ValueError, KeyError, TypeError) as exc:
             if attempt:
-                raise ValueError(f"查新模型返回了无法核验的记录：{exc}") from exc
+                raise ValueError(f"模型返回了无法核验的记录：{exc}") from exc
             messages.extend([{"role": "assistant", "content": reply},
                              {"role": "user", "content": (
                                  f"上次输出未通过校验。错误为 {exc}。\n"
@@ -165,13 +165,22 @@ class ScoopCheck:
                   "failed_sources": [dict(r["errors"]) for r in results if r["errors"]]}
         if not ids:
             return record
-        records = [catalog.papers[pid] for pid in ids]
-        ranked = structured(self.models, self.models.generator, RANK,
-                            {"claim": claim["claim"], "papers": records},
-                            lambda d: strings(d["ids"], 3) and len(set(d["ids"])) == len(d["ids"])
-                            and set(d["ids"]) <= set(ids))
-        selected = {pid: catalog.passages(pid, claim["queries"]) for pid in ranked["ids"]}
-        record["shortlisted"] = ranked["ids"]
+        required = list(dict.fromkeys(pid for result in results for pid in result["hits"].get("KnownSource", [])))
+        other = [pid for pid in ids if pid not in required]
+        shortlisted = list(required)
+        if other:
+            records = [{k:v for k,v in catalog.papers[pid].items() if k not in ("provided_passages", "passage_urls")}
+                       for pid in other]
+            ranked = structured(self.models, self.models.generator, RANK,
+                                {"claim": claim["claim"], "papers": records},
+                                lambda d: strings(d["ids"], 3) and len(set(d["ids"])) == len(d["ids"])
+                                and set(d["ids"]) <= set(other))
+            shortlisted.extend(ranked["ids"])
+        selected = {pid: catalog.passages(pid, claim["queries"]) for pid in shortlisted}
+        record["required_sources"] = required
+        record["shortlisted"] = shortlisted
+        record["provided_source_coverage"] = {pid: list(catalog.papers[pid].get("provided_passages", {}))
+                                              for pid in shortlisted if catalog.papers[pid].get("provided_passages")}
         evidence = {pid: {"title": catalog.papers[pid]["title"], "passages": passages}
                     for pid, passages in selected.items() if passages}
         if not evidence:
@@ -202,8 +211,8 @@ class ScoopCheck:
             paper = catalog.papers[match["id"]]
             url = "https://doi.org/" + paper["doi"] if paper.get("doi") else paper["url"]
             match = {**match, "title": paper["title"], "url": url, "year": paper.get("year"),
-                     "evidence_url": (paper.get("body_url", url) if match["location"] != "abstract"
-                                      else paper["abstract_url"])}
+                     "evidence_url": (paper.get("passage_urls", {}).get(match["location"], paper.get("body_url", url))
+                                      if match["location"] != "abstract" else paper["abstract_url"])}
             record["matches"].append(match)
         if record["matches"]:
             record["status"] = "compared"

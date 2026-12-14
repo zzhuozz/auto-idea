@@ -11,7 +11,14 @@ from autoidea.literature import Paragraphs
 from autoidea.research import JUDGE, DIMENSIONS, ResearchWorkflow
 from autoidea.refinement import refine
 from autoidea.reading import supplied_excerpts
+from autoidea.reading_plan import SCREEN, READ_PLAN
 from test_workflow import scored_reply
+
+
+def initial_plan(first="feedback task", second="active elicitation"):
+    return {"seeds": [], "target": "control for feedback", "givens": [],
+            "routes": [{"front": "target", "question": "effect on decisions", "query": first},
+                       {"front": "mechanism", "question": "effect of the interaction", "query": second}]}
 
 
 def work(n, refs=()):
@@ -31,7 +38,7 @@ class CitationIndex:
         if path:
             return self.rows[path.strip("/")]
         if "search" in params:
-            return {"results":[self.rows["W1"]]}
+            return {"results":[self.rows["W1"]], "meta": {"count": 1}}
         kind, ids = params["filter"].split(":")
         selected = set(ids.split("|"))
         if kind == "openalex_id":
@@ -95,7 +102,7 @@ class PositionTest(unittest.TestCase):
     def test_failed_citing_lookup_persists_partial_without_any_publication_review(self):
         self.index.fail = "W1"
         model = Mock(generator="writer", reviewer="reviewer")
-        model.complete.return_value = json.dumps({"seeds":[],"queries":["feedback task","active elicitation"]})
+        model.complete.return_value = json.dumps(initial_plan("feedback task", "active elicitation"))
         with tempfile.TemporaryDirectory() as tmp:
             output = refine(Path(tmp),4,"original idea","goal",ResearchWorkflow(model,"framework"),seeds=["W1"])
             graph = json.loads(output.with_name("citation-graph.json").read_text())
@@ -113,7 +120,7 @@ class PositionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(app,"Models") as factory:
             factory.return_value.generator = "writer"
             factory.return_value.reviewer = "reviewer"
-            factory.return_value.complete.return_value = json.dumps({"seeds":[],"queries":["search","alternative"]})
+            factory.return_value.complete.return_value = json.dumps(initial_plan("search", "alternative"))
             dst=Path(tmp)/"saved.md"
             with patch("sys.argv",["auto-idea","generate","topic","--seed-work","W1","--out",tmp,"--save",str(dst)]):
                 app.main()
@@ -134,20 +141,52 @@ class PositionTest(unittest.TestCase):
                     self.assertEqual(bool(g.gaps),not ending)
                     self.assertEqual(len(g.citing["W1"]),1+len(ending))
 
-    def exercise_reading(self, folder, location):
+    def test_search_paginates_beyond_eight_and_retains_partial_failures(self):
+        first = [work(n) for n in range(20, 29)]
+        second = [work(n) for n in range(29, 33)]
+        with patch("autoidea.citations.request", side_effect=[
+            {"meta": {"count": 13}, "results": first}, {"meta": {"count": 13}, "results": second}]) as net:
+            result = citations.search("specific research question")
+        self.assertEqual(len(result), 13)
+        self.assertTrue(result.coverage["complete"])
+        self.assertEqual(net.call_args_list[1].kwargs["page"], 2)
+        with patch("autoidea.citations.request", side_effect=[
+            {"meta": {"count": 13}, "results": first}, OSError("rate limited")]):
+            partial = citations.search("specific research question")
+        self.assertEqual(len(partial), 9)
+        self.assertFalse(partial.coverage["complete"])
+        self.assertIn("rate limited", partial.coverage["error"])
+
+    def test_search_zero_is_complete_but_repeated_page_is_not(self):
+        with patch("autoidea.citations.request", return_value={"meta": {"count": 0}, "results": []}):
+            self.assertTrue(citations.search("no hits").coverage["complete"])
+        repeated = {"meta": {"count": 2}, "results": [work(1)]}
+        with patch("autoidea.citations.request", return_value=repeated) as net:
+            result = citations.search("repeated page")
+        self.assertEqual(net.call_count, 2)
+        self.assertFalse(result.coverage["complete"])
+
+    def exercise_reading(self, folder, location, reading_gaps=()):
         stages=[]
         passages = {location:"Our study compares a greedy policy with a choice query."}
         def reply(model,messages):
             stage = messages[0]["content"]
             stages.append(stage)
             if stage == position.PLAN:
-                return json.dumps({"seeds":[],"queries":["dialogue","choice query"]})
+                return json.dumps(initial_plan("dialogue", "choice query"))
             if stage == position.PICK:
                 return json.dumps({"ids":["W1"]})
+            if stage == SCREEN:
+                material = json.loads(messages[1]["content"])
+                return json.dumps({"candidates": [], "excluded": [r["id"] for r in material["papers"]]})
+            if stage == READ_PLAN:
+                return json.dumps({"reads": [], "queries": [], "ready": not reading_gaps,
+                                   "gaps": list(reading_gaps), "reason": "按已读证据与缺口交接"})
             if stage == position.CARD:
                 fact={"value":"compares methods","location":location,"quote":"compares a greedy policy"}
                 return json.dumps({k:fact if k in ("task","contribution","baselines") else None for k in position.FACTS})
             if stage == position.LOCATE:
+                self.assertEqual(json.loads(messages[1]["content"])["reading_gaps"], list(reading_gaps))
                 return json.dumps({"status":"located","closest":"W1","overlap":"shared task","difference":"scope",
                     "baseline":"choice query","test":"controlled comparison","gaps":[],
                     "branches":[{"paper":"W1","comparison":"greedy vs choice query"}],"relations":[],
@@ -171,6 +210,13 @@ class PositionTest(unittest.TestCase):
                 self.assertEqual(report["coverage"]["W1"], {"references_1": 1, "citing_1": 1})
                 if expected=="located":
                     self.assertLess(stages.index(position.LOCATE),stages.index(JUDGE))
+
+    def test_reading_budget_notes_reach_independent_position_without_forcing_verdict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report, stages = self.exercise_reading(Path(tmp), "pdf-p2-c1", ["需判断另一分支是否与当前边界有关"])
+            self.assertEqual(report["status"], "located")
+            self.assertEqual(report["reading_gaps"], ["需判断另一分支是否与当前边界有关"])
+            self.assertIn(position.LOCATE, stages)
 
     def test_cannot_score_bare_notes_and_only_matching_source_header_is_read(self):
         workflow=ResearchWorkflow(Mock(),"")
